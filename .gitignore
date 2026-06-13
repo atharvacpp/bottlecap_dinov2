@@ -1,0 +1,31 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual Environments
+.venv/
+venv/
+env/
+ENV/
+
+# IDE / Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Project specific
+outputs/
+saved_results/
+dataset/
+
+# Model Weights
+*.pt
+*.pth
+*.ckpt
+*.bin
+
+# OS generated files
+.DS_Store
+Thumbs.db
