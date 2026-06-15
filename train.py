@@ -49,7 +49,7 @@ def default_num_workers() -> int:
 
 @dataclass
 class TrainConfig:
-    encoder_name: str = "dinov2_vitb14_reg"
+    encoder_name: str = "dinov2_vits14"
     learning_rate: float = 2e-3
     weight_decay: float = 1e-4
     bottleneck_hidden_ratio: int = 4
@@ -60,8 +60,8 @@ class TrainConfig:
     use_context_recentering: bool = False
     total_iters: int = 50
     batch_size: int = 16
-    image_size: int = 448
-    crop_size: int = 392
+    image_size: int = 224
+    crop_size: int = 224
     warmup_iters: int = 10
     max_ratio: float = 0.01
 
@@ -99,6 +99,7 @@ def train_model(
     device: torch.device,
     eval_loader: DataLoader | None = None,
     eval_every: int | None = None,
+    trial: optuna.Trial | None = None,
 ) -> nn.Module:
     model = build_model(config, device)
     trainable = nn.ModuleList([model.bottleneck, model.decoder])
@@ -149,6 +150,14 @@ def train_model(
             auroc = build_evaluation_report(labels, scores).image_auroc
             logger.info("Iter %d | val AUROC: %.4f", iteration, auroc)
             model.train()
+
+            # Report to Optuna and prune if underperforming
+            if trial is not None:
+                trial.report(auroc, iteration)
+                if trial.should_prune():
+                    logger.info("Trial %d pruned at iter %d (AUROC=%.4f)", trial.number, iteration, auroc)
+                    pbar.close()
+                    raise optuna.TrialPruned()
 
     pbar.close()
     return model
@@ -252,7 +261,11 @@ def run_optuna(args: argparse.Namespace, device: torch.device) -> TrainConfig:
         )
 
         logger.info("Trial %d | config: %s", trial.number, config)
-        model = train_model(config, train_loader, device, val_loader, eval_every=config.total_iters // 2)
+        model = train_model(
+            config, train_loader, device, val_loader,
+            eval_every=config.total_iters // 5,  # Evaluate 5 times per trial for pruning
+            trial=trial,
+        )
         labels, scores, _ = compute_image_scores(model, val_loader, device, max_ratio=config.max_ratio)
         auroc = build_evaluation_report(labels, scores).image_auroc
         logger.info("Trial %d | val AUROC: %.4f", trial.number, auroc)
@@ -262,7 +275,14 @@ def run_optuna(args: argparse.Namespace, device: torch.device) -> TrainConfig:
             torch.cuda.empty_cache()
         return auroc
 
-    study = optuna.create_study(direction="maximize", study_name="dinomaly_bottle_caps")
+    study = optuna.create_study(
+        direction="maximize",
+        study_name="dinomaly_bottle_caps",
+        pruner=optuna.pruners.MedianPruner(
+            n_startup_trials=3,   # Let first 3 trials run fully to establish baseline
+            n_warmup_steps=10,    # Don't prune before iteration 10
+        ),
+    )
     study.optimize(objective, n_trials=args.n_trials, show_progress_bar=True)
 
     best = study.best_trial
@@ -306,11 +326,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--data-root", type=str, default="dataset", help="Root folder containing train/val/test splits")
     parser.add_argument("--output-dir", type=str, default="outputs", help="Directory for checkpoints and reports")
     parser.add_argument("--eval-split", type=str, default="val", choices=["val", "test"], help="Split used for tuning/eval")
-    parser.add_argument("--encoder-name", type=str, default="dinov2_vitb14_reg")
+    parser.add_argument("--encoder-name", type=str, default="dinov2_vits14")
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--num-workers", type=int, default=default_num_workers())
-    parser.add_argument("--image-size", type=int, default=448)
-    parser.add_argument("--crop-size", type=int, default=392)
+    parser.add_argument("--image-size", type=int, default=224)
+    parser.add_argument("--crop-size", type=int, default=224)
     parser.add_argument("--total-iters", type=int, default=50, help="Training iterations for final model")
     parser.add_argument("--trial-iters", type=int, default=50, help="Training iterations per Optuna trial")
     parser.add_argument("--warmup-iters", type=int, default=10)

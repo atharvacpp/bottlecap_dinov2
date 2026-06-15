@@ -19,15 +19,15 @@ from src.utils.metrics import cal_anomaly_maps, get_gaussian_kernel
 
 @dataclass
 class InferenceConfig:
-    encoder_name: str = "dinov2_vitb14_reg"
+    encoder_name: str = "dinov2_vits14"
     bottleneck_hidden_ratio: int = 4
     bottleneck_dropout: float = 0.2
     decoder_depth: int = 8
     target_layer_start: int = 2
     target_layer_count: int = 8
     use_context_recentering: bool = False
-    image_size: int = 448
-    crop_size: int = 392
+    image_size: int = 224
+    crop_size: int = 224
     max_ratio: float = 0.01
 
     @property
@@ -52,7 +52,7 @@ def load_model_from_checkpoint(
         raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
 
     device = resolve_device(device, require_cuda=require_cuda)
-    checkpoint = torch.load(checkpoint_path, map_location=device)
+    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
 
     if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint:
         state_dict = checkpoint["model_state_dict"]

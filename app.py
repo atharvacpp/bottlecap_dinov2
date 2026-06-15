@@ -8,10 +8,12 @@ Run locally:
 from __future__ import annotations
 
 import sys
+import time
 from pathlib import Path
 
 import streamlit as st
 import torch
+
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parent
@@ -72,6 +74,12 @@ def get_model(checkpoint_path: str) -> tuple[torch.nn.Module, object, torch.devi
     configure_cuda_runtime(benchmark=True)
     device = resolve_device(require_cuda=False)
     model, config = load_model_from_checkpoint(checkpoint_path, device=device, require_cuda=False)
+    # GPU warmup — first CUDA call is always slow due to kernel JIT compilation
+    if device.type == "cuda":
+        dummy = torch.randn(1, 3, config.image_size, config.image_size)
+        with torch.inference_mode():
+            _ = compute_anomaly_score(model, dummy, device, max_ratio=config.max_ratio)
+        torch.cuda.synchronize()
     return model, config, device
 
 
@@ -131,18 +139,26 @@ def main() -> None:
 
     image = Image.open(uploaded)
     st.subheader("Uploaded Image")
-    st.image(image, use_container_width=True)
+    st.image(image, width="stretch")
 
-    import time
     with st.spinner("Analyzing cap quality..."):
-        start_time = time.perf_counter()
         tensor = preprocess_image(image, config)
-        score, anomaly_map = compute_anomaly_score(
-            model,
-            tensor,
-            device,
-            max_ratio=config.max_ratio,
-        )
+
+        # Time ONLY the model inference — not preprocessing
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        start_time = time.perf_counter()
+
+        with torch.inference_mode():
+            score, _ = compute_anomaly_score(
+                model,
+                tensor,
+                device,
+                max_ratio=config.max_ratio,
+            )
+
+        if device.type == "cuda":
+            torch.cuda.synchronize()
         inference_time = time.perf_counter() - start_time
 
     is_bad = score >= threshold
@@ -153,7 +169,7 @@ def main() -> None:
         st.markdown('<div class="good-result">✅ GOOD CAP</div>', unsafe_allow_html=True)
 
     st.markdown(
-        f'<div class="score-debug">Anomaly score: <b>{score:.6f}</b> &nbsp;|&nbsp; Threshold: <b>{threshold:.4f}</b> &nbsp;|&nbsp; Inference time: <b>{inference_time:.4f}s</b></div>',
+        f'<div class="score-debug">Anomaly score: <b>{score:.6f}</b> &nbsp;|&nbsp; Threshold: <b>{threshold:.4f}</b> &nbsp;|&nbsp; Inference time: <b>{inference_time * 1000:.1f} ms</b></div>',
         unsafe_allow_html=True,
     )
 
@@ -163,15 +179,14 @@ def main() -> None:
                 "classification": "BAD" if is_bad else "GOOD",
                 "anomaly_score": float(score),
                 "threshold": float(threshold),
-                "inference_time_s": float(inference_time),
+                "inference_time_ms": round(inference_time * 1000, 2),
                 "max_ratio": config.max_ratio,
                 "image_size": config.image_size,
                 "crop_size": config.crop_size,
                 "encoder": config.encoder_name,
+                "device": str(device),
             }
         )
-        st.caption("Anomaly heatmap (brighter = higher reconstruction error)")
-        st.image(anomaly_map.numpy(), clamp=True, use_container_width=True)
 
 
 if __name__ == "__main__":

@@ -16,10 +16,30 @@ IMAGENET_STD = (0.229, 0.224, 0.225)
 IMAGE_EXTENSIONS = ("*.png", "*.jpg", "*.jpeg", "*.bmp", "*.tif", "*.tiff", "*.webp", "*.PNG", "*.JPG", "*.JPEG")
 
 
-def get_dinov2_transforms(image_size: int = 448, crop_size: int = 392):
-    """Resize, center-crop, and normalize images for DINOv2."""
+class PadToSquare:
+    """Pad a PIL image to a square using black borders, preserving aspect ratio.
+
+    This prevents distortion when the camera ROI (e.g. from PLC/Pypylon)
+    produces non-square frames before they are resized to 224x224.
+    """
+
+    def __call__(self, img: Image.Image) -> Image.Image:
+        w, h = img.size
+        if w == h:
+            return img
+        max_side = max(w, h)
+        pad_left = (max_side - w) // 2
+        pad_top = (max_side - h) // 2
+        padded = Image.new("RGB", (max_side, max_side), (0, 0, 0))
+        padded.paste(img, (pad_left, pad_top))
+        return padded
+
+
+def get_dinov2_transforms(image_size: int = 224, crop_size: int = 224):
+    """Pad to square, resize, center-crop, and normalize images for DINOv2."""
     transform = transforms.Compose(
         [
+            PadToSquare(),
             transforms.Resize((image_size, image_size), interpolation=transforms.InterpolationMode.BICUBIC),
             transforms.ToTensor(),
             transforms.CenterCrop(crop_size),
@@ -83,8 +103,8 @@ def get_dataloaders(
     data_root: str | Path,
     batch_size: int = 16,
     num_workers: int = 4,
-    image_size: int = 448,
-    crop_size: int = 392,
+    image_size: int = 224,
+    crop_size: int = 224,
     eval_split: Literal["val", "test"] = "val",
 ) -> tuple[DataLoader, DataLoader]:
     transform = get_dinov2_transforms(image_size=image_size, crop_size=crop_size)

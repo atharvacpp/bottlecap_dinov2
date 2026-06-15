@@ -17,7 +17,7 @@ class DinomalyModel(nn.Module):
 
     def __init__(
         self,
-        encoder_name: str = "dinov2_vitb14_reg",
+        encoder_name: str = "dinov2_vits14",
         target_layers: Sequence[int] | None = None,
         bottleneck_hidden_ratio: int = 4,
         bottleneck_dropout: float = 0.2,
@@ -34,8 +34,19 @@ class DinomalyModel(nn.Module):
 
         self.encoder = load_dinov2_encoder(encoder_name, device=device)
         self.target_layers = list(target_layers or config["default_target_layers"])
-        self.fuse_layer_encoder = fuse_layer_encoder or [[0, 1, 2, 3], [4, 5, 6, 7]]
-        self.fuse_layer_decoder = fuse_layer_decoder or [[0, 1, 2, 3], [4, 5, 6, 7]]
+
+        if fuse_layer_encoder is None:
+            num_enc = len(self.target_layers)
+            half_enc = num_enc // 2
+            self.fuse_layer_encoder = [list(range(half_enc)), list(range(half_enc, num_enc))]
+        else:
+            self.fuse_layer_encoder = fuse_layer_encoder
+
+        if fuse_layer_decoder is None:
+            half_dec = decoder_depth // 2
+            self.fuse_layer_decoder = [list(range(half_dec)), list(range(half_dec, decoder_depth))]
+        else:
+            self.fuse_layer_decoder = fuse_layer_decoder
         self.use_context_recentering = use_context_recentering
 
         if use_context_recentering and not hasattr(self.encoder, "num_register_tokens"):
@@ -163,7 +174,7 @@ class DinomalyModel(nn.Module):
 
 
 def build_dinomaly_model(
-    encoder_name: str = "dinov2_vitb14_reg",
+    encoder_name: str = "dinov2_vits14",
     target_layers: Sequence[int] | None = None,
     bottleneck_hidden_ratio: int = 4,
     bottleneck_dropout: float = 0.2,

@@ -29,3 +29,9 @@ dataset/
 # OS generated files
 .DS_Store
 Thumbs.db
+
+# Environment variables
+.env
+
+# Logs
+*.log

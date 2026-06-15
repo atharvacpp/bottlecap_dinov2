@@ -9,7 +9,7 @@ from src.utils.device import resolve_device
 
 
 def load_dinov2_encoder(
-    encoder_name: str = "dinov2_vitb14_reg",
+    encoder_name: str = "dinov2_vits14",
     device: torch.device | None = None,
 ) -> nn.Module:
     """Load a frozen DINOv2 backbone via torch.hub and place it on GPU."""
@@ -25,8 +25,8 @@ def load_dinov2_encoder(
         raise ValueError(f"Unsupported encoder '{encoder_name}'. Choose from {list(hub_models)}")
 
     if device is None:
-        device = resolve_device(require_cuda=True)
-    else:
+        device = resolve_device(require_cuda=False)
+    elif not isinstance(device, torch.device):
         device = torch.device(device)
     encoder = torch.hub.load("facebookresearch/dinov2", hub_models[encoder_name])
     encoder.eval()

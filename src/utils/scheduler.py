@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
-from torch.optim.lr_scheduler import _LRScheduler
+from torch.optim.lr_scheduler import LRScheduler
 
 
-class WarmCosineScheduler(_LRScheduler):
+class WarmCosineScheduler(LRScheduler):
     def __init__(
         self,
         optimizer,
@@ -22,7 +24,11 @@ class WarmCosineScheduler(_LRScheduler):
         iters = np.arange(max(total_iters - warmup_iters, 1))
         schedule = final_value + 0.5 * (base_value - final_value) * (1 + np.cos(np.pi * iters / len(iters)))
         self.schedule = np.concatenate((warmup_schedule, schedule))
-        super().__init__(optimizer)
+        # Suppress the benign "step() before optimizer.step()" warning
+        # triggered by _LRScheduler.__init__ calling self.step() internally.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            super().__init__(optimizer)
 
     def get_lr(self):
         if self.last_epoch >= self.total_iters:
