@@ -13,6 +13,7 @@ from pathlib import Path
 
 import streamlit as st
 import torch
+from matplotlib import cm
 
 from PIL import Image
 
@@ -21,14 +22,21 @@ sys.path.insert(0, str(ROOT))
 
 from src.inference import (
     compute_anomaly_score,
-    load_default_threshold,
     load_model_from_checkpoint,
+    overlay_heatmap,
     preprocess_image,
 )
 from src.utils.device import configure_cuda_runtime, format_device_label, resolve_device
+from src.vision import (
+    ZoneThresholds,
+    compute_anomaly_statistics,
+    detect_bottle_cap,
+    draw_detected_cap,
+    image_to_rgb_array,
+)
 
 DEFAULT_CHECKPOINT = ROOT / "outputs" / "best_model.pt"
-DEFAULT_THRESHOLD = load_default_threshold(ROOT / "outputs", default=0.5)
+DEFAULT_ZONE_THRESHOLDS = ZoneThresholds()
 
 st.set_page_config(
     page_title="Bottle Cap Quality Inspector",
@@ -94,15 +102,33 @@ def main() -> None:
             value=str(DEFAULT_CHECKPOINT),
             help="Path to best_model.pt (or another .pt/.pth checkpoint from training).",
         )
-        threshold = st.slider(
-            "Anomaly threshold",
+        st.subheader("Zone thresholds")
+        st.caption("Scores are on a 0–100 scale. A zone fails when its score ≥ threshold.")
+        inner_thresh = st.slider(
+            "Inner — text / logo",
             min_value=0.0,
-            max_value=1.0,
-            value=float(DEFAULT_THRESHOLD),
-            step=0.001,
-            format="%.4f",
-            help="Scores at or above this value are classified as BAD. "
-            "Use the optimal threshold from your evaluation report.",
+            max_value=100.0,
+            value=float(DEFAULT_ZONE_THRESHOLDS.inner),
+            step=1.0,
+        )
+        middle_thresh = st.slider(
+            "Middle — shoulder",
+            min_value=0.0,
+            max_value=100.0,
+            value=float(DEFAULT_ZONE_THRESHOLDS.middle),
+            step=1.0,
+        )
+        outer_thresh = st.slider(
+            "Outer — lip / edge",
+            min_value=0.0,
+            max_value=100.0,
+            value=float(DEFAULT_ZONE_THRESHOLDS.outer),
+            step=1.0,
+        )
+        zone_thresholds = ZoneThresholds(
+            inner=inner_thresh,
+            middle=middle_thresh,
+            outer=outer_thresh,
         )
         st.divider()
         device = resolve_device(require_cuda=False)
@@ -117,7 +143,7 @@ def main() -> None:
     if not checkpoint_path.exists():
         st.warning(
             f"Checkpoint not found at `{checkpoint_path}`. "
-            "Train the model first (`python train.py`) or update the path in the sidebar."
+            "Place your trained weights at `outputs/best_model.pt` or update the path in the sidebar."
         )
         st.stop()
 
@@ -137,9 +163,24 @@ def main() -> None:
         st.info("Choose an image file to begin inspection.")
         return
 
-    image = Image.open(uploaded)
-    st.subheader("Uploaded Image")
-    st.image(image, width="stretch")
+    image = Image.open(uploaded).convert("RGB")
+    rgb = image_to_rgb_array(image)
+
+    try:
+        cap = detect_bottle_cap(rgb)
+    except Exception as exc:
+        st.error(f"Cap detection failed: {exc}")
+        return
+
+    radius = cap.radius if cap is not None else 0
+    st.metric("Detected Cap Radius", f"{radius} pixels")
+
+    if radius <= 0:
+        st.warning("No bottle cap detected. Please upload a clear photo with the cap visible.")
+        st.image(image, width="stretch", caption="Uploaded image (no cap detected)")
+        return
+
+    annotated = draw_detected_cap(rgb, cap.center, cap.radius)
 
     with st.spinner("Analyzing cap quality..."):
         tensor = preprocess_image(image, config)
@@ -150,36 +191,96 @@ def main() -> None:
         start_time = time.perf_counter()
 
         with torch.inference_mode():
-            score, _ = compute_anomaly_score(
+            score, anomaly_map = compute_anomaly_score(
                 model,
                 tensor,
                 device,
                 max_ratio=config.max_ratio,
             )
 
+        zone_stats = compute_anomaly_statistics(
+            anomaly_map,
+            center=cap.center,
+            radius=cap.radius,
+            image_size=(rgb.shape[1], rgb.shape[0]),
+            thresholds=zone_thresholds,
+            top_ratio=0.05,
+        )
+
         if device.type == "cuda":
             torch.cuda.synchronize()
         inference_time = time.perf_counter() - start_time
 
-    is_bad = score >= threshold
+    is_defective = zone_stats.is_defective
     st.subheader("Inspection Result")
-    if is_bad:
-        st.markdown('<div class="bad-result">❌ BAD CAP (Defect Detected)</div>', unsafe_allow_html=True)
+    if is_defective:
+        st.markdown(
+            '<div class="bad-result">❌ DEFECTIVE CAP (Zone threshold exceeded)</div>',
+            unsafe_allow_html=True,
+        )
     else:
         st.markdown('<div class="good-result">✅ GOOD CAP</div>', unsafe_allow_html=True)
 
     st.markdown(
-        f'<div class="score-debug">Anomaly score: <b>{score:.6f}</b> &nbsp;|&nbsp; Threshold: <b>{threshold:.4f}</b> &nbsp;|&nbsp; Inference time: <b>{inference_time * 1000:.1f} ms</b></div>',
+        f'<div class="score-debug">Inference time: <b>{inference_time * 1000:.1f} ms</b> &nbsp;|&nbsp; '
+        f"Global score (ref): <b>{score:.4f}</b></div>",
         unsafe_allow_html=True,
     )
+
+    st.subheader("Zone thresholds")
+    thresh_cols = st.columns(3)
+    threshold_rows = [
+        ("Inner — text / logo", zone_stats.inner_threshold),
+        ("Middle — shoulder", zone_stats.middle_threshold),
+        ("Outer — lip / edge", zone_stats.outer_threshold),
+    ]
+    for col, (label, thresh) in zip(thresh_cols, threshold_rows):
+        with col:
+            st.metric(label, f"{thresh:.0f}")
+
+    st.subheader("Zone scores")
+    zone_cols = st.columns(3)
+    zones = [
+        ("Inner", zone_stats.inner_score, zone_stats.inner_passed),
+        ("Middle", zone_stats.middle_score, zone_stats.middle_passed),
+        ("Outer", zone_stats.outer_score, zone_stats.outer_passed),
+    ]
+    for col, (name, zscore, passed) in zip(zone_cols, zones):
+        with col:
+            st.metric(f"{name} score", f"{zscore:.1f}")
+            status = "✅ Pass" if passed else "❌ Fail"
+            st.caption(status)
+
+    heatmap_np = anomaly_map.squeeze().cpu().numpy()
+    overlay = overlay_heatmap(image, heatmap_np)
+    hm_norm = heatmap_np.astype("float32")
+    hm_norm = (hm_norm - hm_norm.min()) / (hm_norm.max() - hm_norm.min() + 1e-8)
+    heatmap_rgb = (cm.jet(hm_norm)[..., :3] * 255).astype("uint8")
+    heatmap_display = Image.fromarray(heatmap_rgb).resize(image.size, Image.BILINEAR)
+
+    st.subheader("Anomaly heatmaps")
+    heatmap_cols = st.columns(3)
+    with heatmap_cols[0]:
+        st.image(
+            annotated,
+            width="stretch",
+            caption=f"Detected cap (center={cap.center}, radius={cap.radius}px)",
+        )
+    with heatmap_cols[1]:
+        st.image(heatmap_display, width="stretch", caption="Anomaly heatmap")
+    with heatmap_cols[2]:
+        st.image(overlay, width="stretch", caption="Heatmap overlay")
 
     with st.expander("Debug details"):
         st.write(
             {
-                "classification": "BAD" if is_bad else "GOOD",
-                "anomaly_score": float(score),
-                "threshold": float(threshold),
+                "overall_status": zone_stats.status,
+                "global_anomaly_score": float(score),
                 "inference_time_ms": round(inference_time * 1000, 2),
+                "cap_center": cap.center,
+                "cap_radius_px": cap.radius,
+                "zone_thresholds": zone_thresholds.as_dict(),
+                "zone_statistics": zone_stats.to_dict(),
                 "max_ratio": config.max_ratio,
                 "image_size": config.image_size,
                 "crop_size": config.crop_size,

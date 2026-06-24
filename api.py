@@ -87,14 +87,12 @@ async def predict(file: UploadFile = File(...)):
 
     # Preprocess and inference
     tensor = preprocess_image(image, CONFIG)
-
-    with torch.autocast(device_type=DEVICE.type, dtype=torch.float16, enabled=DEVICE.type == "cuda"):
-        score, _ = compute_anomaly_score(
-            MODEL,
-            tensor,
-            DEVICE,
-            max_ratio=CONFIG.max_ratio,
-        )
+    score, _ = compute_anomaly_score(
+        MODEL,
+        tensor,
+        DEVICE,
+        max_ratio=CONFIG.max_ratio,
+    )
 
     is_bad = float(score) >= DEFAULT_THRESHOLD
     label = "BAD" if is_bad else "GOOD"

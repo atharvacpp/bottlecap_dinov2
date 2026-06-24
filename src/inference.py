@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import re
+import time
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
@@ -15,6 +17,8 @@ from src.data.dataset import get_dinov2_transforms
 from src.models.dinomaly import build_dinomaly_model
 from src.utils.device import resolve_device
 from src.utils.metrics import cal_anomaly_maps, get_gaussian_kernel
+
+IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".bmp", ".PNG", ".JPG", ".JPEG")
 
 
 @dataclass
@@ -129,3 +133,65 @@ def compute_anomaly_score(
         score = float(torch.sort(flat_map, dim=1, descending=True)[0][:, :top_k].mean(dim=1).item())
 
     return score, anomaly_map.squeeze().cpu()
+
+
+def collect_images(folder: str | Path, limit: int | None = None) -> list[Path]:
+    folder = Path(folder)
+    paths: list[Path] = []
+    for ext in IMAGE_EXTENSIONS:
+        paths.extend(folder.glob(f"*{ext}"))
+    paths = sorted(set(paths))
+    return paths[:limit] if limit else paths
+
+
+def overlay_heatmap(pil_image: Image.Image, heatmap: np.ndarray, alpha: float = 0.55) -> np.ndarray:
+    """Blend anomaly heatmap onto the original RGB image (returns float array 0-1)."""
+    from matplotlib import cm
+
+    img = np.asarray(pil_image.convert("RGB"), dtype=np.float32) / 255.0
+    hm = heatmap.astype(np.float32)
+    hm = (hm - hm.min()) / (hm.max() - hm.min() + 1e-8)
+    hm_color = cm.jet(hm)[..., :3]
+    hm_resized = np.array(
+        Image.fromarray((hm_color * 255).astype(np.uint8)).resize(pil_image.size, Image.BILINEAR),
+        dtype=np.float32,
+    ) / 255.0
+    return np.clip((1 - alpha) * img + alpha * hm_resized, 0, 1)
+
+
+@torch.no_grad()
+def inspect_image(
+    model: torch.nn.Module,
+    config: InferenceConfig,
+    device: torch.device,
+    image_path: str | Path,
+    threshold: float | None = None,
+) -> dict[str, Any]:
+    """Single-threaded inspection: preprocess → infer → score → heatmap."""
+    image_path = Path(image_path)
+    threshold = threshold if threshold is not None else load_default_threshold("outputs", default=0.5)
+    pil_image = Image.open(image_path).convert("RGB")
+
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    t0 = time.perf_counter()
+
+    tensor = preprocess_image(pil_image, config)
+    score, heatmap = compute_anomaly_score(model, tensor, device, max_ratio=config.max_ratio)
+
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    inference_ms = (time.perf_counter() - t0) * 1000.0
+
+    label = "BAD" if score >= threshold else "GOOD"
+    heatmap_np = heatmap.numpy()
+    return {
+        "path": image_path,
+        "label": label,
+        "score": score,
+        "threshold": threshold,
+        "inference_ms": inference_ms,
+        "image": pil_image,
+        "heatmap": heatmap_np,
+        "overlay": overlay_heatmap(pil_image, heatmap_np),
+    }

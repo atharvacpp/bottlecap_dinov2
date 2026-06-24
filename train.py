@@ -6,8 +6,8 @@ Usage:
   # Hyperparameter search + final training
   python train.py --data-root dataset --tune --n-trials 20
 
-  # Train with fixed hyperparameters (skip Optuna)
-  python train.py --data-root dataset --skip-tune
+  # Train with fixed hyperparameters (skip Optuna) — 50 epochs
+  python train.py --data-root dataset --skip-tune --epochs 50
 """
 
 from __future__ import annotations
@@ -58,7 +58,7 @@ class TrainConfig:
     target_layer_start: int = 2
     target_layer_count: int = 8
     use_context_recentering: bool = False
-    total_iters: int = 50
+    epochs: int = 50
     batch_size: int = 16
     image_size: int = 224
     crop_size: int = 224
@@ -100,6 +100,7 @@ def train_model(
     eval_loader: DataLoader | None = None,
     eval_every: int | None = None,
     trial: optuna.Trial | None = None,
+    max_iterations: int | None = None,
 ) -> nn.Module:
     model = build_model(config, device)
     trainable = nn.ModuleList([model.bottleneck, model.decoder])
@@ -110,54 +111,69 @@ def train_model(
         weight_decay=config.weight_decay,
         eps=1e-10,
     )
+
+    steps_per_epoch = len(train_loader)
+    if max_iterations is not None:
+        total_iters = max_iterations
+        num_epochs = (total_iters + steps_per_epoch - 1) // steps_per_epoch
+    else:
+        num_epochs = config.epochs
+        total_iters = num_epochs * steps_per_epoch
+
     scheduler = WarmCosineScheduler(
         optimizer,
         base_value=config.learning_rate,
         final_value=config.learning_rate * 0.1,
-        total_iters=config.total_iters,
-        warmup_iters=config.warmup_iters,
+        total_iters=total_iters,
+        warmup_iters=min(config.warmup_iters, max(total_iters - 1, 1)),
     )
     loss_fn = CosineHardMiningLoss(p_final=0.9, p_schedule_steps=1000, factor=0.1)
 
     model.train()
     iteration = 0
-    train_iter = iter(train_loader)
-    pbar = tqdm(total=config.total_iters, desc="Training")
+    pbar = tqdm(total=total_iters, desc="Training")
 
-    while iteration < config.total_iters:
-        try:
-            images, _, _ = next(train_iter)
-        except StopIteration:
-            train_iter = iter(train_loader)
-            images, _, _ = next(train_iter)
+    for epoch in range(num_epochs):
+        for images, _, _ in train_loader:
+            if iteration >= total_iters:
+                break
 
-        images = images.to(device, non_blocking=True)
-        encoder_features, decoder_features = model(images)
-        loss = loss_fn(encoder_features, decoder_features, global_step=iteration)
+            images = images.to(device, non_blocking=True)
+            encoder_features, decoder_features = model(images)
+            loss = loss_fn(encoder_features, decoder_features, global_step=iteration)
 
-        optimizer.zero_grad(set_to_none=True)
-        loss.backward()
-        nn.utils.clip_grad_norm_(trainable.parameters(), max_norm=0.1)
-        optimizer.step()
-        scheduler.step()
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            nn.utils.clip_grad_norm_(trainable.parameters(), max_norm=0.1)
+            optimizer.step()
+            scheduler.step()
 
-        iteration += 1
-        pbar.update(1)
-        pbar.set_postfix(loss=f"{loss.item():.4f}")
+            iteration += 1
+            pbar.update(1)
+            pbar.set_postfix(epoch=epoch + 1, loss=f"{loss.item():.4f}")
 
-        if eval_loader is not None and eval_every is not None and iteration % eval_every == 0:
-            labels, scores, _ = compute_image_scores(model, eval_loader, device, max_ratio=config.max_ratio)
-            auroc = build_evaluation_report(labels, scores).image_auroc
-            logger.info("Iter %d | val AUROC: %.4f", iteration, auroc)
-            model.train()
+            if eval_loader is not None and eval_every is not None and iteration % eval_every == 0:
+                labels, scores, _ = compute_image_scores(
+                    model, eval_loader, device, max_ratio=config.max_ratio
+                )
+                auroc = build_evaluation_report(labels, scores).image_auroc
+                logger.info("Epoch %d | iter %d | val AUROC: %.4f", epoch + 1, iteration, auroc)
+                model.train()
 
-            # Report to Optuna and prune if underperforming
-            if trial is not None:
-                trial.report(auroc, iteration)
-                if trial.should_prune():
-                    logger.info("Trial %d pruned at iter %d (AUROC=%.4f)", trial.number, iteration, auroc)
-                    pbar.close()
-                    raise optuna.TrialPruned()
+                if trial is not None:
+                    trial.report(auroc, iteration)
+                    if trial.should_prune():
+                        logger.info(
+                            "Trial %d pruned at iter %d (AUROC=%.4f)",
+                            trial.number,
+                            iteration,
+                            auroc,
+                        )
+                        pbar.close()
+                        raise optuna.TrialPruned()
+
+        if iteration >= total_iters:
+            break
 
     pbar.close()
     return model
@@ -226,7 +242,7 @@ def create_trial_config(trial: optuna.Trial, args: argparse.Namespace) -> TrainC
         target_layer_start=layer_start,
         target_layer_count=layer_count,
         use_context_recentering=trial.suggest_categorical("use_context_recentering", [False, True]),
-        total_iters=args.trial_iters,
+        epochs=1,
         batch_size=args.batch_size,
         image_size=args.image_size,
         crop_size=args.crop_size,
@@ -262,9 +278,13 @@ def run_optuna(args: argparse.Namespace, device: torch.device) -> TrainConfig:
 
         logger.info("Trial %d | config: %s", trial.number, config)
         model = train_model(
-            config, train_loader, device, val_loader,
-            eval_every=config.total_iters // 5,  # Evaluate 5 times per trial for pruning
+            config,
+            train_loader,
+            device,
+            val_loader,
+            eval_every=max(1, args.trial_iters // 5),
             trial=trial,
+            max_iterations=args.trial_iters,
         )
         labels, scores, _ = compute_image_scores(model, val_loader, device, max_ratio=config.max_ratio)
         auroc = build_evaluation_report(labels, scores).image_auroc
@@ -298,7 +318,7 @@ def run_optuna(args: argparse.Namespace, device: torch.device) -> TrainConfig:
         target_layer_start=best.params["target_layer_start"],
         target_layer_count=best.params["target_layer_count"],
         use_context_recentering=best.params["use_context_recentering"],
-        total_iters=args.total_iters,
+        epochs=args.epochs,
         batch_size=args.batch_size,
         image_size=args.image_size,
         crop_size=args.crop_size,
@@ -331,8 +351,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-workers", type=int, default=default_num_workers())
     parser.add_argument("--image-size", type=int, default=224)
     parser.add_argument("--crop-size", type=int, default=224)
-    parser.add_argument("--total-iters", type=int, default=50, help="Training iterations for final model")
-    parser.add_argument("--trial-iters", type=int, default=50, help="Training iterations per Optuna trial")
+    parser.add_argument("--epochs", type=int, default=50, help="Number of full passes over the training set")
+    parser.add_argument("--trial-iters", type=int, default=50, help="Optimizer steps per Optuna trial")
     parser.add_argument("--warmup-iters", type=int, default=10)
     parser.add_argument("--max-ratio", type=float, default=0.01, help="Top pixel ratio for image-level score")
     parser.add_argument("--seed", type=int, default=42)
@@ -358,7 +378,7 @@ def main() -> None:
     else:
         config = TrainConfig(
             encoder_name=args.encoder_name,
-            total_iters=args.total_iters,
+            epochs=args.epochs,
             batch_size=args.batch_size,
             image_size=args.image_size,
             crop_size=args.crop_size,
@@ -376,7 +396,13 @@ def main() -> None:
         eval_split=args.eval_split,
     )
 
-    logger.info("Training final model for %d iterations...", config.total_iters)
+    steps_per_epoch = len(train_loader)
+    logger.info(
+        "Training final model for %d epochs (%d steps/epoch, %d total steps)...",
+        config.epochs,
+        steps_per_epoch,
+        config.epochs * steps_per_epoch,
+    )
     model = train_model(config, train_loader, device)
 
     checkpoint_path = output_dir / "best_model.pt"

@@ -1,66 +1,131 @@
 # Bottle Cap Quality Inspector (Dinomaly)
 
-This repository contains the complete pipeline for a visual inspection system that detects defects in bottle caps using Dinomaly (based on DINOv2). It provides high-speed threaded inference designed for PLC integration, an interactive Streamlit application for visualization, and a FastAPI backend for RESTful deployments.
+Visual inspection for defective bottle caps using **Dinomaly** (frozen DINOv2 encoder + lightweight decoder). The pipeline detects each cap with OpenCV Hough circles, scores anomaly heatmaps globally and per-zone (inner / middle / outer), and surfaces results in a notebook, Streamlit UI, or FastAPI endpoint.
 
-## Features
-
-- **Training & Hyperparameter Tuning**: Complete training pipeline (`train.py`) with support for Optuna to find the best hyperparameters.
-- **High-Speed Threaded Inference**: A dedicated pipeline (`threaded_inference.py`) optimized for high-throughput scenarios, running predictions and logging in separate threads to achieve minimal latency.
-- **FastAPI Backend**: A ready-to-deploy backend (`api.py`) for serving predictions over HTTP.
-- **Streamlit Web App**: An interactive GUI (`app.py`) for local testing and visualization of individual bottle caps.
-
-## Installation
-
-1. Clone the repository.
-2. Create and activate a virtual environment.
-3. Install the required dependencies:
+## Setup
 
 ```bash
+python -m venv .venv
+.venv\Scripts\activate          # Windows
+# source .venv/bin/activate     # Linux / macOS
+
+# Install PyTorch for your platform (CPU or CUDA): https://pytorch.org
+pip install torch torchvision
+
 pip install -r requirements.txt
 ```
 
-## Usage
+**GPU inference:** activate the project venv before launching Streamlit or Jupyter so CUDA is used when available.
 
-### 1. Training the Model
+## Dataset layout
 
-To train the model and search for optimal hyperparameters using Optuna:
+```
+dataset/
+├── train/good/
+├── val/good/  val/bad/
+└── test/good/ test/bad/
+```
+
+Place cap images under `good/` or `bad/` as appropriate. The `dataset/` folder is gitignored.
+
+## 1. Train the model
+
+```bash
+python train.py --data-root dataset --skip-tune --epochs 50
+```
+
+Optional hyperparameter search:
+
 ```bash
 python train.py --data-root dataset --tune --n-trials 20
 ```
 
-To skip tuning and use default hyperparameters:
+Writes `outputs/best_model.pt`, evaluation plots, and metric reports.
+
+## 2. Inspect with heatmaps (Jupyter)
+
 ```bash
-python train.py --data-root dataset --skip-tune
+jupyter notebook inspect_caps.ipynb
 ```
-Checkpoints will be saved in the `outputs/` directory.
 
-### 2. High-Speed Inference (PLC/Industrial)
+The notebook loads the checkpoint, configures per-zone thresholds, and for each image shows:
 
-For industrial deployment where maximum throughput is critical, use the threaded inference pipeline:
+- Detected cap · anomaly heatmap · overlay
+- Per-zone scores vs thresholds (inner / middle / outer)
+- Global score, label, and inference time
+
+Edit `IMAGE_PATHS` in the last cell to point at your test images.
+
+## 3. Streamlit web UI
+
 ```bash
-python threaded_inference.py --image-dir dataset/test/bad --checkpoint outputs/best_model.pt
+streamlit run app.py
+# or double-click run_app.bat (Windows)
 ```
-Results are instantly printed to the console and asynchronously logged to a CSV file.
 
-### 3. Running the FastAPI Server
+Upload a cap image to get:
 
-To run the REST API:
+- Hough circle detection and cap radius
+- Zone-based pass/fail with adjustable thresholds in the sidebar
+- Three-panel heatmap view (detected cap, heatmap, overlay)
+
+## 4. FastAPI backend
+
 ```bash
 uvicorn api:app --reload --host 0.0.0.0 --port 8000
 ```
-Then send a POST request with an image to `http://127.0.0.1:8000/predict`.
 
-### 4. Running the Streamlit App
+`POST /predict` — upload a PNG/JPG; returns JSON with anomaly score, label, and inference time. Metrics are saved under `saved_results/metrics/`.
 
-For an interactive web interface:
-```bash
-streamlit run app.py
+## Inspection API (Python)
+
+```python
+from src.inspection import CapInspector, plot_inspection, plot_zone_thresholds, print_zone_thresholds
+from src.vision import ZoneThresholds, compute_anomaly_statistics, detect_bottle_cap, image_to_rgb_array
+
+inspector = CapInspector("outputs/best_model.pt")
+result = inspector.inspect("dataset/test/bad/scratch (1).jpg")
+
+rgb = image_to_rgb_array(result.path)
+cap = detect_bottle_cap(rgb)
+zone_stats = compute_anomaly_statistics(
+    result.heatmap,
+    center=cap.center,
+    radius=cap.radius,
+    image_size=(rgb.shape[1], rgb.shape[0]),
+    thresholds=ZoneThresholds(inner=40, middle=55, outer=85),
+)
+
+print_zone_thresholds(zone_stats)
+plot_inspection(result, cap_center=cap.center, cap_radius=cap.radius, zone_stats=zone_stats)
+plot_zone_thresholds(zone_stats)
 ```
-This will open a web application where you can upload bottle cap images and see the inspection results instantly.
 
-## Project Structure
+## Project structure
 
-- `src/`: Core source code including model definitions, data loaders, and inference utilities.
-- `dataset/`: Training, validation, and test images (not tracked in Git).
-- `outputs/`: Saved checkpoints and evaluation reports.
-- `saved_results/`: Inference logs and API metrics.
+```
+dinomaly/
+├── app.py                 # Streamlit UI
+├── api.py                 # FastAPI inference server
+├── train.py               # Training & evaluation CLI
+├── inspect_caps.ipynb     # Notebook inspection workflow
+├── run_app.bat            # Windows launcher for Streamlit
+├── requirements.txt
+├── src/
+│   ├── data/              # Dataset loaders & transforms
+│   ├── inference.py       # Model load, scoring, heatmap overlay
+│   ├── inspection/        # CapInspector + matplotlib visualization
+│   ├── models/            # Dinomaly model & DINOv2 encoder
+│   ├── utils/             # Loss, metrics, scheduler, device helpers
+│   └── vision/            # Cap detection (OpenCV) & zone scoring
+└── outputs/               # Checkpoints & eval reports (gitignored)
+```
+
+## Tools summary
+
+| File | Purpose |
+|------|---------|
+| `train.py` | Train Dinomaly; optional Optuna tuning |
+| `inspect_caps.ipynb` | Interactive heatmap + zone inspection |
+| `app.py` / `run_app.bat` | Streamlit upload UI with heatmaps |
+| `api.py` | REST API for batch / service integration |

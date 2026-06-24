@@ -76,9 +76,9 @@ class LinearAttention2(nn.Module):
         q = nn.functional.elu(q) + 1.0
         k = nn.functional.elu(k) + 1.0
 
-        kv = torch.einsum("...sd,...se->...de", k, v)
-        z = 1.0 / torch.einsum("...sd,...d->...s", q, k.sum(dim=-2))
-        x = torch.einsum("...de,...sd,...s->...se", kv, q, z)
+        kv = k.transpose(-2, -1) @ v
+        z = 1.0 / (q * k.sum(dim=-2, keepdim=True)).sum(dim=-1)
+        x = (q @ kv) * z.unsqueeze(-1)
         x = x.transpose(1, 2).reshape(batch_size, num_tokens, channels)
 
         x = self.proj(x)
